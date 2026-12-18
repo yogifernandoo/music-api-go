@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -28,6 +29,61 @@ type Song struct {
 	StreamURL string `json:"stream_url"`
 	Duration  string `json:"duration"`
 	Mood      string `json:"mood"`
+	Source    string `json:"source,omitempty"`
+}
+
+// SearchResult is the common shape returned by the hybrid search sources.
+type SearchResult struct {
+	ID        string `json:"id"`
+	Title     string `json:"title"`
+	Artist    string `json:"artist"`
+	Thumbnail string `json:"thumbnail"`
+	Duration  string `json:"duration"`
+	Type      string `json:"type"`
+	Source    string `json:"source,omitempty"`
+	StreamURL string `json:"stream_url,omitempty"`
+}
+
+type SearchResponse struct {
+	Query     string         `json:"query"`
+	TopResult SearchResult   `json:"top_result"`
+	Songs     []SearchResult `json:"songs"`
+	Videos    []SearchResult `json:"videos"`
+	Playlists []SearchResult `json:"playlists"`
+}
+
+type ytmSearchItem struct {
+	VideoID    string `json:"videoId"`
+	PlaylistID string `json:"playlistId"`
+	BrowseID   string `json:"browseId"`
+	Title      string `json:"title"`
+	Artists    []struct {
+		Name string `json:"name"`
+	} `json:"artists"`
+	Artist     string `json:"artist"`
+	Duration   string `json:"duration"`
+	DurationS  int    `json:"duration_seconds"`
+	ResultType string `json:"resultType"`
+	Type       string `json:"type"`
+	Thumbnails []struct {
+		URL string `json:"url"`
+	} `json:"thumbnails"`
+}
+
+type ytDLPPlaylist struct {
+	Entries []ytDLPEntry `json:"entries"`
+}
+
+type ytDLPEntry struct {
+	ID         string  `json:"id"`
+	Title      string  `json:"title"`
+	Channel    string  `json:"channel"`
+	Uploader   string  `json:"uploader"`
+	Duration   float64 `json:"duration"`
+	Thumbnail  string  `json:"thumbnail"`
+	Thumbnails []struct {
+		URL string `json:"url"`
+	} `json:"thumbnails"`
 }
 
 type DeezerSearchResponse struct {
@@ -285,6 +341,228 @@ func proxyYTM(c *fiber.Ctx, path string, params url.Values) error {
 	return c.Status(resp.StatusCode).Type("json").Send(body)
 }
 
+func firstThumbnail(item ytmSearchItem) string {
+	if len(item.Thumbnails) == 0 {
+		return ""
+	}
+	return item.Thumbnails[len(item.Thumbnails)-1].URL
+}
+
+func ytmArtist(item ytmSearchItem) string {
+	if len(item.Artists) > 0 {
+		names := make([]string, 0, len(item.Artists))
+		for _, artist := range item.Artists {
+			if strings.TrimSpace(artist.Name) != "" {
+				names = append(names, artist.Name)
+			}
+		}
+		if len(names) > 0 {
+			return strings.Join(names, ", ")
+		}
+	}
+	return item.Artist
+}
+
+func normalizeYTMResults(raw []byte, baseURL string) ([]SearchResult, error) {
+	var items []ytmSearchItem
+	if err := json.Unmarshal(raw, &items); err != nil {
+		var envelope struct {
+			Items     []ytmSearchItem `json:"items"`
+			Results   []ytmSearchItem `json:"results"`
+			Songs     []ytmSearchItem `json:"songs"`
+			Videos    []ytmSearchItem `json:"videos"`
+			Playlists []ytmSearchItem `json:"playlists"`
+		}
+		if envelopeErr := json.Unmarshal(raw, &envelope); envelopeErr != nil {
+			return nil, err
+		}
+		items = envelope.Items
+		if len(items) == 0 {
+			items = envelope.Results
+		}
+		for _, item := range envelope.Songs {
+			item.ResultType = "song"
+			items = append(items, item)
+		}
+		for _, item := range envelope.Videos {
+			item.ResultType = "video"
+			items = append(items, item)
+		}
+		for _, item := range envelope.Playlists {
+			item.ResultType = "playlist"
+			items = append(items, item)
+		}
+	}
+
+	results := make([]SearchResult, 0, len(items))
+	for _, item := range items {
+		id := item.VideoID
+		if id == "" {
+			id = item.PlaylistID
+		}
+		if id == "" {
+			id = item.BrowseID
+		}
+		resultType := strings.ToLower(item.ResultType)
+		if resultType == "" {
+			resultType = strings.ToLower(item.Type)
+		}
+		if item.VideoID == "" && id != "" {
+			resultType = "playlist"
+		}
+		if id == "" || strings.TrimSpace(item.Title) == "" {
+			continue
+		}
+		if resultType == "" {
+			resultType = "song"
+		}
+		if resultType != "song" && resultType != "video" && resultType != "playlist" {
+			resultType = "song"
+		}
+		duration := item.Duration
+		if duration == "" && item.DurationS > 0 {
+			duration = formatDuration(item.DurationS)
+		}
+		results = append(results, SearchResult{
+			ID: id, Title: item.Title, Artist: ytmArtist(item),
+			Thumbnail: firstThumbnail(item), Duration: duration, Type: resultType,
+			StreamURL: fmt.Sprintf("%s/api/stream?id=%s", baseURL, url.QueryEscape(id)),
+		})
+	}
+	return results, nil
+}
+
+func searchYouTubeMusic(ctx context.Context, query, resultType, baseURL string) ([]SearchResult, error) {
+	params := url.Values{}
+	params.Set("q", query)
+	params.Set("limit", "20")
+	if resultType == "songs" {
+		params.Set("filter", "songs")
+	} else if resultType == "videos" {
+		params.Set("filter", "videos")
+	} else if resultType == "playlists" {
+		params.Set("filter", "playlists")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:8081/search?"+params.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("ytmusicapi status %s", resp.Status)
+	}
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	return normalizeYTMResults(raw, baseURL)
+}
+
+func searchYouTube(ctx context.Context, query, baseURL string) ([]SearchResult, error) {
+	commandCtx, cancel := context.WithTimeout(ctx, 9*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(commandCtx, ytDlpCommand,
+		"--flat-playlist", "--dump-single-json", "--no-warnings", "--skip-download",
+		"ytsearch20:"+query)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("yt-dlp search gagal: %v (%s)", err, strings.TrimSpace(stderr.String()))
+	}
+	var data ytDLPPlaylist
+	if err := json.Unmarshal(stdout.Bytes(), &data); err != nil {
+		return nil, err
+	}
+	results := make([]SearchResult, 0, len(data.Entries))
+	for _, item := range data.Entries {
+		if item.ID == "" || strings.TrimSpace(item.Title) == "" {
+			continue
+		}
+		duration := ""
+		if item.Duration > 0 {
+			duration = formatDuration(int(item.Duration))
+		}
+		artist := item.Channel
+		if artist == "" {
+			artist = item.Uploader
+		}
+		results = append(results, SearchResult{
+			ID: item.ID, Title: item.Title, Artist: artist, Thumbnail: item.Thumbnail,
+			Duration: duration, Type: "video",
+			StreamURL: fmt.Sprintf("%s/api/stream?id=%s", baseURL, url.QueryEscape(item.ID)),
+		})
+	}
+	return results, nil
+}
+
+func hybridSearch(ctx context.Context, query, searchType, baseURL string) SearchResponse {
+	response := SearchResponse{
+		Query: query, Songs: []SearchResult{}, Videos: []SearchResult{}, Playlists: []SearchResult{},
+	}
+	var ytmResults, youtubeResults []SearchResult
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	searchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	if searchType == "all" || searchType == "songs" || searchType == "playlists" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results, err := searchYouTubeMusic(searchCtx, query, searchType, baseURL)
+			if err == nil {
+				mu.Lock()
+				ytmResults = results
+				mu.Unlock()
+			}
+		}()
+	}
+	if searchType == "all" || searchType == "videos" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results, err := searchYouTube(searchCtx, query, baseURL)
+			if err == nil {
+				mu.Lock()
+				youtubeResults = results
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+
+	// YTM is merged first so its richer official metadata wins on duplicate IDs.
+	seen := make(map[string]bool)
+	merged := append(append([]SearchResult{}, ytmResults...), youtubeResults...)
+	for _, result := range merged {
+		if result.ID == "" || seen[result.ID] {
+			continue
+		}
+		seen[result.ID] = true
+		switch result.Type {
+		case "playlist":
+			response.Playlists = append(response.Playlists, result)
+		case "video":
+			response.Videos = append(response.Videos, result)
+		default:
+			response.Songs = append(response.Songs, result)
+		}
+	}
+	if len(response.Songs) > 0 {
+		response.TopResult = response.Songs[0]
+	} else if len(response.Videos) > 0 {
+		response.TopResult = response.Videos[0]
+	} else if len(response.Playlists) > 0 {
+		response.TopResult = response.Playlists[0]
+	}
+	return response
+}
+
 func main() {
 	app := fiber.New(fiber.Config{
 		StreamRequestBody: true,
@@ -354,18 +632,76 @@ func main() {
 		return c.JSON(fiber.Map{"status": "success", "mood": mood, "data": songs})
 	})
 
-	app.Get("/api/search", func(c *fiber.Ctx) error {
+	searchHandler := func(c *fiber.Ctx) error {
+		if !allowSearchRequest(c) {
+			return c.Status(http.StatusTooManyRequests).JSON(fiber.Map{"status": "error", "message": "Terlalu banyak permintaan pencarian", "data": []Song{}})
+		}
 		query := strings.TrimSpace(c.Query("q"))
 		if query == "" {
-			return c.JSON(fiber.Map{"status": "success", "data": []Song{}})
+			return c.JSON(fiber.Map{"status": "success", "query": "", "data": []Song{}})
 		}
-		songs, err := fetchFromDeezer(c, query, "Search")
-		if err != nil {
-			return c.Status(500).JSON(fiber.Map{"status": "error", "message": "Pencarian gagal"})
+		limit := parseSearchLimit(c.Query("limit"), 30)
+		_, ranked, err := searchCatalog(c.Context(), query, limit, getBaseURL(c))
+		if err != nil && len(ranked) == 0 {
+			return c.Status(http.StatusServiceUnavailable).JSON(fiber.Map{"status": "error", "message": "Pencarian sementara tidak tersedia", "data": []Song{}})
 		}
-		go prefetchSongsInBackground(songs, 4)
-		return c.JSON(fiber.Map{"status": "success", "query": query, "data": songs})
+		return c.JSON(fiber.Map{"status": "success", "query": query, "data": legacySongs(ranked, getBaseURL(c))})
+	}
+	app.Get("/api/search", searchHandler)
+
+	allSearchHandler := func(c *fiber.Ctx) error {
+		if !allowSearchRequest(c) {
+			return c.Status(http.StatusTooManyRequests).JSON(fiber.Map{"status": "error", "message": "Terlalu banyak permintaan pencarian", "data": []CatalogItem{}})
+		}
+		query := strings.TrimSpace(c.Query("q"))
+		if query == "" {
+			return c.Status(http.StatusBadRequest).JSON(fiber.Map{"status": "error", "message": "Parameter q wajib diisi", "data": []CatalogItem{}})
+		}
+		limit := parseSearchLimit(c.Query("limit"), 30)
+		catalog, ranked, err := searchCatalog(c.Context(), query, limit, getBaseURL(c))
+		if err != nil && len(ranked) == 0 {
+			return c.Status(http.StatusServiceUnavailable).JSON(fiber.Map{"status": "error", "message": "Pencarian sementara tidak tersedia", "data": []CatalogItem{}})
+		}
+		return c.JSON(universalSearchResponse(query, catalog, getBaseURL(c), limit))
+	}
+	app.Get("/api/search/all", allSearchHandler)
+	app.Get("/search", allSearchHandler)
+
+	app.Get("/api/search/suggestions", func(c *fiber.Ctx) error {
+		if !allowSearchRequest(c) {
+			return c.Status(http.StatusTooManyRequests).JSON(fiber.Map{"status": "error", "message": "Terlalu banyak permintaan pencarian", "data": []string{}})
+		}
+		query := strings.TrimSpace(c.Query("q"))
+		return c.JSON(fiber.Map{"status": "success", "data": suggestionsForQuery(query)})
 	})
+
+	discoveryHandler := func(c *fiber.Ctx) error {
+		name := strings.TrimSpace(c.Query("name"))
+		if name == "" {
+			name = strings.TrimSpace(c.Query("q"))
+		}
+		if name == "" {
+			name = "musik Indonesia"
+		}
+		if c.Path() == "/api/trending" || c.Path() == "/api/charts" || c.Path() == "/api/new-releases" || c.Path() == "/api/home" {
+			name = "musik Indonesia " + strings.TrimSpace(strings.TrimPrefix(c.Path(), "/api/"))
+		}
+		limit := parseSearchLimit(c.Query("limit"), 20)
+		_, ranked, err := searchCatalog(c.Context(), name, limit, getBaseURL(c))
+		if err != nil && len(ranked) == 0 {
+			return c.Status(http.StatusServiceUnavailable).JSON(fiber.Map{"status": "error", "message": "Discovery sementara tidak tersedia", "data": []Song{}})
+		}
+		return c.JSON(fiber.Map{"status": "success", "query": name, "official": false, "data": legacySongs(ranked, getBaseURL(c))})
+	}
+	app.Get("/api/home", discoveryHandler)
+	app.Get("/api/trending", discoveryHandler)
+	app.Get("/api/charts", discoveryHandler)
+	app.Get("/api/new-releases", discoveryHandler)
+	app.Get("/api/genre", discoveryHandler)
+	app.Get("/api/mood", discoveryHandler)
+	app.Get("/api/artist", discoveryHandler)
+	app.Get("/api/album", discoveryHandler)
+	app.Get("/api/playlist", discoveryHandler)
 
 	app.Get("/api/radio", func(c *fiber.Ctx) error {
 		artist := strings.TrimSpace(c.Query("artist"))
@@ -416,6 +752,8 @@ func main() {
 	}
 	app.Get("/api/stream", streamHandler)
 	app.Get("/api/play", streamHandler)
+	app.Get("/stream", streamHandler)
+	app.Get("/play", streamHandler)
 
 	app.Get("/api/lyrics", func(c *fiber.Ctx) error {
 		rawArtist := strings.TrimSpace(c.Query("artist"))
