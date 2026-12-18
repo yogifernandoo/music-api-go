@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -112,13 +113,20 @@ type StreamCacheItem struct {
 }
 
 var (
-	httpClient   = &http.Client{Timeout: 15 * time.Second}
-	searchCache  = make(map[string]SearchCacheItem)
-	streamCache  sync.Map
-	cacheMutex   sync.RWMutex
-	resolveLocks sync.Map
-	ytDlpCommand = getYtDlpBinary()
+	httpClient     = &http.Client{Timeout: 15 * time.Second}
+	searchCache    = make(map[string]SearchCacheItem)
+	streamCache    = make(map[string]StreamCacheItem)
+	streamCacheMu  sync.Mutex
+	cacheMutex     sync.RWMutex
+	resolveFlights sync.Map
+	ytDlpCommand   = getYtDlpBinary()
 )
+
+const maxStreamCacheEntries = 256
+
+type streamFlight struct{ done chan struct{} }
+
+var audioURLResolver = resolveWithYTDLP
 
 func getYtDlpBinary() string {
 	if runtime.GOOS == "windows" {
@@ -249,33 +257,119 @@ func resolveFullAudioURL(trackQuery, quality string) (string, error) {
 }
 
 func resolveAudioURL(cacheIdentity, target, quality string) (string, error) {
+	return resolveAudioURLContext(context.Background(), cacheIdentity, target, quality)
+}
+
+func streamIdentityHash(identity string) string {
+	sum := sha256.Sum256([]byte(identity))
+	return fmt.Sprintf("%x", sum[:6])
+}
+
+func streamCacheGet(key string) (string, bool) {
+	streamCacheMu.Lock()
+	defer streamCacheMu.Unlock()
+	item, found := streamCache[key]
+	if !found {
+		return "", false
+	}
+	if time.Now().After(item.ExpiresAt) {
+		delete(streamCache, key)
+		return "", false
+	}
+	return item.DirectURL, true
+}
+
+func streamCacheDelete(key string) {
+	streamCacheMu.Lock()
+	delete(streamCache, key)
+	streamCacheMu.Unlock()
+}
+
+func streamCachePut(key, directURL string, expiresAt time.Time) {
+	if directURL == "" || !expiresAt.After(time.Now()) {
+		return
+	}
+	streamCacheMu.Lock()
+	defer streamCacheMu.Unlock()
+	if len(streamCache) >= maxStreamCacheEntries {
+		for oldKey := range streamCache {
+			delete(streamCache, oldKey)
+			break
+		}
+	}
+	streamCache[key] = StreamCacheItem{DirectURL: directURL, ExpiresAt: expiresAt}
+}
+
+func streamURLExpiry(directURL string) time.Time {
+	// yt-dlp commonly exposes the signed URL expiry as `expire` (Unix seconds).
+	// Use a conservative local TTL and never cache past the source expiry.
+	expiresAt := time.Now().Add(30 * time.Minute)
+	parsed, err := url.Parse(directURL)
+	if err == nil {
+		if raw := parsed.Query().Get("expire"); raw != "" {
+			if seconds, parseErr := strconv.ParseInt(raw, 10, 64); parseErr == nil {
+				sourceExpiry := time.Unix(seconds, 0).Add(-30 * time.Second)
+				if sourceExpiry.Before(expiresAt) {
+					expiresAt = sourceExpiry
+				}
+			}
+		}
+	}
+	return expiresAt
+}
+
+func logStreamMetric(event, identity, quality, cacheState string, started time.Time, err error) {
+	fields := fmt.Sprintf(`{"event":%q,"identity_hash":%q,"quality":%q,"cache":%q,"elapsed_ms":%d`, event, streamIdentityHash(identity), quality, cacheState, time.Since(started).Milliseconds())
+	if err != nil {
+		fields += fmt.Sprintf(`,"error":%q`, err.Error())
+	}
+	log.Printf("%s}", fields)
+}
+
+func resolveAudioURLContext(ctx context.Context, cacheIdentity, target, quality string) (string, error) {
+	started := time.Now()
 	quality, valid := normalizeQuality(quality)
 	if !valid {
 		return "", fmt.Errorf("kualitas stream tidak valid")
 	}
 	key := streamCacheKey(cacheIdentity, quality)
 
-	if cached, found := streamCache.Load(key); found {
-		item := cached.(StreamCacheItem)
-		if time.Now().Before(item.ExpiresAt) {
-			return item.DirectURL, nil
-		}
-		streamCache.Delete(key)
+	if directURL, found := streamCacheGet(key); found {
+		logStreamMetric("stream_resolve", cacheIdentity, quality, "hit", started, nil)
+		return directURL, nil
 	}
 
-	// Lock per track prevents simultaneous requests from rerunning yt-dlp.
-	lockVal, _ := resolveLocks.LoadOrStore(key, &sync.Mutex{})
-	mu := lockVal.(*sync.Mutex)
-	mu.Lock()
-	defer mu.Unlock()
-
-	// Cek ulang cache setelah mendapat giliran lock
-	if cached, found := streamCache.Load(key); found {
-		item := cached.(StreamCacheItem)
-		if time.Now().Before(item.ExpiresAt) {
-			return item.DirectURL, nil
+	flight := &streamFlight{done: make(chan struct{})}
+	actual, loaded := resolveFlights.LoadOrStore(key, flight)
+	if loaded {
+		logStreamMetric("stream_resolve_wait", cacheIdentity, quality, "inflight", started, nil)
+		select {
+		case <-actual.(*streamFlight).done:
+			return resolveAudioURLContext(ctx, cacheIdentity, target, quality)
+		case <-ctx.Done():
+			return "", ctx.Err()
 		}
 	}
+	defer func() {
+		resolveFlights.Delete(key)
+		close(flight.done)
+	}()
+
+	// The shared resolver is independent from an individual request. A client
+	// disconnect must not cancel other clients waiting for the same URL.
+	resolveCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	directURL, err := audioURLResolver(resolveCtx, target, quality)
+	if err != nil {
+		logStreamMetric("stream_resolve", cacheIdentity, quality, "miss", started, err)
+		return "", err
+	}
+	streamCachePut(key, directURL, streamURLExpiry(directURL))
+	logStreamMetric("stream_resolve", cacheIdentity, quality, "miss_store", started, nil)
+	return directURL, nil
+}
+
+func resolveWithYTDLP(ctx context.Context, target, quality string) (string, error) {
 
 	args := []string{
 		"-f", formatForQuality(quality),
@@ -290,7 +384,7 @@ func resolveAudioURL(cacheIdentity, target, quality string) (string, error) {
 	}
 	args = append(args, target)
 
-	cmd := exec.Command(ytDlpCommand, args...)
+	cmd := exec.CommandContext(ctx, ytDlpCommand, args...)
 
 	var out bytes.Buffer
 	var stderr bytes.Buffer
@@ -298,7 +392,9 @@ func resolveAudioURL(cacheIdentity, target, quality string) (string, error) {
 	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {
-		log.Printf("[yt-dlp ERROR] bin=%s target=%q err=%v stderr=%s\n", ytDlpCommand, target, err, stderr.String())
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		return "", fmt.Errorf("yt-dlp gagal: %v", err)
 	}
 
@@ -307,11 +403,6 @@ func resolveAudioURL(cacheIdentity, target, quality string) (string, error) {
 	if directURL == "" {
 		return "", fmt.Errorf("stream url kosong")
 	}
-
-	streamCache.Store(key, StreamCacheItem{
-		DirectURL: directURL,
-		ExpiresAt: time.Now().Add(2 * time.Hour),
-	})
 
 	return directURL, nil
 }
@@ -733,6 +824,7 @@ func main() {
 	})
 
 	streamHandler := func(c *fiber.Ctx) error {
+		started := time.Now()
 		query := strings.TrimSpace(c.Query("q"))
 		videoID := strings.TrimSpace(c.Query("id"))
 		if query == "" && videoID == "" {
@@ -744,10 +836,15 @@ func main() {
 		}
 
 		cacheIdentity, target := streamTarget(query, videoID)
-		directURL, err := resolveAudioURL(cacheIdentity, target, quality)
+		if strings.EqualFold(strings.TrimSpace(c.Query("refresh")), "1") || strings.EqualFold(strings.TrimSpace(c.Query("refresh")), "true") {
+			streamCacheDelete(streamCacheKey(cacheIdentity, quality))
+		}
+		directURL, err := resolveAudioURLContext(c.Context(), cacheIdentity, target, quality)
 		if err != nil {
+			logStreamMetric("stream_redirect", cacheIdentity, quality, "error", started, err)
 			return c.Status(http.StatusBadGateway).SendString("Gagal mengambil stream lagu: " + err.Error())
 		}
+		logStreamMetric("stream_redirect", cacheIdentity, quality, "ready", started, nil)
 		return c.Redirect(directURL, fiber.StatusFound)
 	}
 	app.Get("/api/stream", streamHandler)
